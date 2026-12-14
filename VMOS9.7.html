@@ -427,11 +427,12 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
   const THERM = {
     ambientC: 24,
     idleFloorC: 34,          // spinning-but-idle steady state
-    heatPerSeekDeg: 0.010,   // per cylinder crossed
+    heatPerSeekDeg: 0.0012,  // per cylinder crossed (full stroke ~1.2C)
     heatPerSectorDeg: 0.0009,
     spinHeatPerMs: 0.00035,  // spindle friction while spinning
     coolPerMs: 0.00060,      // Newtonian cooling coefficient toward ambient
     recalDeltaC: 3.0,        // trigger thermal recal per this much drift
+    recalCooldownMs: 4000,   // never chain recals; let the coil cool first
     recalMinMs: 90,
     recalMaxMs: 380,
     seekDriftPerDeg: 0.0022  // seek time scales with (temp - idleFloor)
@@ -444,6 +445,7 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
     cmdOverheadCycles: 2400, // decode + setup per command
     eccCyclesPerSector: 900
   };
+  const BUF_SECTORS = Math.floor(CTRL.bufferBytes / 512); // 32 KB read-ahead buffer
 
   // ATA status bits
   const ST = { BSY:0x80, DRDY:0x40, DWF:0x20, DSC:0x10, DRQ:0x08, CORR:0x04, IDX:0x02, ERR:0x01 };
@@ -524,6 +526,7 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
       // thermal
       this.tempC = THERM.ambientC;
       this._tempAtLastRecal = THERM.ambientC;
+      this._lastRecalAt = -Infinity;
       this.recalCount = 0;
 
       // wear / defects
@@ -599,9 +602,11 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
     // advance simulated time by dt ms (host-clock path also uses this)
     advance(dt) {
       if (dt <= 0) return;
-      // integrate in bounded steps so thermal/wear stay stable at any dt
+      // 1 ms steps: fine enough that rotational latency and the PIO handshake
+      // are not quantised into full 8 ms ticks (which made a track read ~8x
+      // slow). The thermal integrator is stable at this step.
       let remain = dt;
-      const STEP = 8;
+      const STEP = 1;
       while (remain > 0) {
         const s = Math.min(STEP, remain);
         this.clock += s;
@@ -673,8 +678,11 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
       this.tempC += (floor - this.tempC) * (1 - Math.exp(-THERM.coolPerMs * dt));
       if (this.spinning) this.headHoursMs += dt;
 
-      // thermal recalibration trigger
+      // thermal recalibration trigger. A cooldown is essential: a recal is a
+      // full-stroke seek out and back, and without the pause its own coil heat
+      // re-arms the 3 C trigger immediately, so the drive never leaves BSY.
       if (this.atSpeed && !this.op &&
+          this.clock - this._lastRecalAt >= THERM.recalCooldownMs &&
           Math.abs(this.tempC - this._tempAtLastRecal) >= THERM.recalDeltaC) {
         this._triggerThermalRecal();
       }
@@ -682,6 +690,7 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
     _triggerThermalRecal() {
       const dur = THERM.recalMinMs + this.jitterRng() * (THERM.recalMaxMs - THERM.recalMinMs);
       this._tempAtLastRecal = this.tempC;
+      this._lastRecalAt = this.clock;
       this.recalCount++; this.stats.recals++; this.stats.thermalPauseMs += dur;
       // model as a blocking op that also re-references heads (seek 0 and back)
       this.op = { kind:'thermal-recal', phase:'busy', endsAt:this.clock + dur, restoreCyl:this.cylinder };
@@ -805,6 +814,7 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
           const withRetry = (cmd === CMD.READ || cmd === CMD.WRITE || cmd === CMD.VERIFY);
           this.op = { kind:isWrite?'write':(isVerify?'verify':'read'),
                       lba, count, index:0, withRetry, phase:'seek',
+                      buf:[], mediaNext:lba, rotateUntil:0,
                       startCHS:{startCyl,startHead,startSec} };
           const { cyl } = this.lbaToCHS(lba);
           this._beginSeek(this._cylNow(), cyl);
@@ -869,6 +879,7 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
       }
 
       // read / write / verify pipeline
+      if (op.kind === 'read') { this._serviceRead(op); return; }
       if (op.phase === 'seek') {
         if (!this._seek) {
           if (!this.atSpeed) return; // must be at speed to read media
@@ -880,13 +891,7 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
       if (op.phase === 'rotate') {
         if (this.clock >= op.rotateUntil) {
           const lba = op.lba + op.index;
-          if (op.kind === 'read') {
-            const sec = this._mediaRead(lba, op.withRetry);
-            if (sec.error) { this._fail(sec.error, op.index); return; }
-            this._beginTransfer(sec.data, 'read', 512);
-            this.reg.status = (this.reg.status & ~ST.BSY) | ST.DRDY | ST.DRQ;
-            this.irq = true; op.phase = 'xfer';
-          } else if (op.kind === 'write') {
+          if (op.kind === 'write') {
             this._beginTransfer(new Uint8Array(512), 'write', 512);
             this.reg.status = (this.reg.status & ~ST.BSY) | ST.DRQ;
             op.phase = 'xfer';
@@ -901,6 +906,35 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
         return;
       }
       // 'xfer' phase waits for host to drain/fill the data register
+    }
+
+    // READ look-ahead. The platter does not stop while the host drains a sector;
+    // the controller keeps pulling passing sectors into its 32 KB buffer. A
+    // sequential 17-sector track read therefore takes about one revolution, not
+    // one host frame per sector.
+    _serviceRead(op) {
+      const end = op.lba + op.count;
+      if (op.phase === 'seek') {
+        if (this._seek) return;
+        if (!this.atSpeed) return;      // must be at speed to read media
+        op.phase = 'rotate';
+        op.rotateUntil = this.clock + this._rotLatencyTo(op.mediaNext);
+      }
+      let guard = 0;
+      while (op.buf.length < BUF_SECTORS && op.mediaNext < end &&
+             this.clock >= op.rotateUntil && guard++ < BUF_SECTORS) {
+        const sec = this._mediaRead(op.mediaNext, op.withRetry);
+        if (sec.error) { op.buf.length = 0; this.xfer = null; this._fail(sec.error, op.mediaNext - op.lba); return; }
+        op.buf.push(sec.data);
+        op.mediaNext++;
+        op.rotateUntil = (op.mediaNext < end) ? this.clock + this._rotLatencyTo(op.mediaNext) : 0;
+        if (!this.xfer) break;          // hand the first sector to the host now
+      }
+      if (!this.xfer && op.buf.length) {
+        this._beginTransfer(op.buf[0], 'read', 512);
+        this.reg.status = (this.reg.status & ~ST.BSY) | ST.DRDY | ST.DRQ;
+        this.irq = true; op.phase = 'xfer';
+      }
     }
 
     _rotLatencyTo(lba) {
@@ -923,6 +957,21 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
       this.reg.status &= ~ST.DRQ;
       if (op.kind === 'identify') { this.op = null; this.reg.status |= ST.DRDY; this.xfer = null; return; }
       this.stats.bytesRead += 512; this.readTotal++;
+      if (op.kind === 'read') {
+        op.buf.shift(); op.index++;
+        if (op.index >= op.count) { this.xfer = null; this._complete(ST.DSC); return; }
+        if (op.buf.length) {          // next sector is already in the buffer
+          this._beginTransfer(op.buf[0], 'read', 512);
+          this.reg.status = (this.reg.status & ~ST.BSY) | ST.DRDY | ST.DRQ;
+          op.phase = 'xfer';
+          return;
+        }
+        this.xfer = null;             // the drained sector is gone; wait for media
+        this.reg.status = (this.reg.status & ~ST.DRQ) | ST.BSY;
+        op.phase = 'rotate';
+        op.rotateUntil = this.clock + this._rotLatencyTo(op.mediaNext);
+        return;
+      }
       this._afterSector();
     }
     _sectorFilled() { // finished receiving a write sector from host
@@ -1036,12 +1085,18 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
     _pollUntil(pred, timeoutMs = 60000) {
       return new Promise((resolve, reject) => {
         const startClk = this.clock;
+        // Bounded batch, then yield. The old host-clock path called check()
+        // recursively once per simulated ms, which overflows the stack on a
+        // long spin-up or seek. This stays iterative.
         const check = () => {
-          this._service();
-          if (pred()) return resolve();
-          if (this.clock - startClk > timeoutMs) return reject(new Error('ATA timeout'));
-          if (this.selfClock) setTimeout(check, 1);
-          else { this.advance(1); check(); }
+          for (let i = 0; i < 64; i++) {
+            this._service();
+            if (pred()) return resolve();
+            if (this.clock - startClk > timeoutMs) return reject(new Error('ATA timeout'));
+            if (this.selfClock) break;      // the real-time loop advances the clock
+            this.advance(1);
+          }
+          setTimeout(check, this.selfClock ? 1 : 0);
         };
         check();
       });
@@ -1278,34 +1333,48 @@ body.gsod-jolt #crt{filter:brightness(1.6) contrast(1.4)}
         : new Uint8Array((typeof bytes === 'number') ? bytes : 0);
       if (typeof bytes === 'number') for (let i = 0; i < data.length; i++) data[i] = (i * 31 + 7) & 0xff;
 
+      // Read the directory BEFORE spending clusters: a duplicate name or a full
+      // root must fail cleanly, without leaking a chain or adding a second entry.
+      const nm = str8_3(name);
+      const root = await this._readRoot();
+      let slot = -1;
+      for (let o = 0; o < root.length; o += 32) {
+        if (root[o] === 0x00) { if (slot < 0) slot = o; break; }
+        if (root[o] === 0xE5) { if (slot < 0) slot = o; continue; }
+        if (root[o + 11] & 0x08) continue;              // volume label / LFN
+        if (this._name(root, o, true) === nm) throw new Error('file already exists: ' + name);
+      }
+      if (slot < 0) throw new Error('root directory full');
+
       const spc = this.bpb.spc, cbytes = spc * SEC;
       const nClusters = Math.max(1, Math.ceil(data.length / cbytes));
-      // allocate via first-fit, chaining as we go (fragments across holes)
       const chain = [];
-      let search = 2;
-      for (let i = 0; i < nClusters; i++) {
-        const c = this._firstFree(search);
-        if (c < 0) throw new Error('disk full');
-        chain.push(c);
-        await this._setFat(c, 0xFFFF); // claim (EOC for now)
-        search = c + 1;
-      }
-      for (let i = 0; i < chain.length - 1; i++) await this._setFat(chain[i], chain[i + 1]);
-      await this._setFat(chain[chain.length - 1], 0xFFFF);
+      try {
+        // allocate via first-fit, chaining as we go (fragments across holes)
+        let search = 2;
+        for (let i = 0; i < nClusters; i++) {
+          const c = this._firstFree(search);
+          if (c < 0) throw new Error('disk full');
+          chain.push(c);
+          await this._setFat(c, 0xFFFF); // claim (EOC for now)
+          search = c + 1;
+        }
+        for (let i = 0; i < chain.length - 1; i++) await this._setFat(chain[i], chain[i + 1]);
+        await this._setFat(chain[chain.length - 1], 0xFFFF);
 
-      // write the data clusters (through the bus => real seeks between fragments)
-      for (let i = 0; i < chain.length; i++) {
-        const buf = new Uint8Array(cbytes);
-        buf.set(data.subarray(i * cbytes, Math.min((i + 1) * cbytes, data.length)));
-        await this._wr(this._clusterLBA(chain[i]), buf, spc);
+        // write the data clusters (through the bus => real seeks between fragments)
+        for (let i = 0; i < chain.length; i++) {
+          const buf = new Uint8Array(cbytes);
+          buf.set(data.subarray(i * cbytes, Math.min((i + 1) * cbytes, data.length)));
+          await this._wr(this._clusterLBA(chain[i]), buf, spc);
+        }
+      } catch (e) {
+        // never leave claimed-but-unused clusters behind
+        for (const c of chain) { try { await this._setFat(c, 0x0000); } catch (_) {} }
+        throw e;
       }
 
       // add directory entry (first free slot)
-      const root = await this._readRoot();
-      let slot = -1;
-      for (let o = 0; o < root.length; o += 32) { if (root[o] === 0x00 || root[o] === 0xE5) { slot = o; break; } }
-      if (slot < 0) throw new Error('root directory full');
-      const nm = str8_3(name);
       this._ascii(root, slot, nm);
       root[slot + 11] = 0x20; // archive
       this._u16(root, slot + 26, chain[0]);
@@ -1780,24 +1849,36 @@ const HDD = (function () {
       this._spend(2);                   // T1 + T2 to external memory (miss/uncached/write)
     }
 
-    // ---------- memory reads (little-endian) ----------
+    // ---------- memory reads (little-endian, address lines wrap) ----------
+    // A 16/32-bit access can start near the top of RAM. Real address lines are
+    // masked, so the bytes wrap to 0 instead of running off the array. One bus
+    // cycle is still charged for the whole transaction, not one per byte.
     read8 (a) { a = this._addr(a); this._memCycle(a, false); return this.dv.getUint8(a); }
-    read16(a) { a = this._addr(a); this._memCycle(a, false); return this.dv.getUint16(a, true); }
-    read32(a) { a = this._addr(a); this._memCycle(a, false); return this.dv.getUint32(a, true) >>> 0; }
+    read16(a) { a = this._addr(a); this._memCycle(a, false);
+      return (this.dv.getUint8(a) | (this.dv.getUint8(this._addr(a + 1)) << 8)) >>> 0; }
+    read32(a) { a = this._addr(a); this._memCycle(a, false);
+      return (this.dv.getUint8(a) | (this.dv.getUint8(this._addr(a + 1)) << 8) |
+              (this.dv.getUint8(this._addr(a + 2)) << 16) | (this.dv.getUint8(this._addr(a + 3)) << 24)) >>> 0; }
 
-    // ---------- memory writes (write-through) ----------
+    // ---------- memory writes (write-through, address lines wrap) ----------
     // NOTE: writes are unchecked here; access-rule enforcement (kernel floor ->
     // #GP) lives in the CPU, which owns the protection policy (spec §7).
     write8 (a, v) { a = this._addr(a); this._memCycle(a, true); this.dv.setUint8 (a, v & 0xFF); }
-    write16(a, v) { a = this._addr(a); this._memCycle(a, true); this.dv.setUint16(a, v & 0xFFFF, true); }
-    write32(a, v) { a = this._addr(a); this._memCycle(a, true); this.dv.setUint32(a, v >>> 0, true); }
+    write16(a, v) { a = this._addr(a); this._memCycle(a, true);
+      this.dv.setUint8(a, v & 0xFF); this.dv.setUint8(this._addr(a + 1), (v >>> 8) & 0xFF); }
+    write32(a, v) { a = this._addr(a); this._memCycle(a, true); v >>>= 0;
+      this.dv.setUint8(a, v & 0xFF); this.dv.setUint8(this._addr(a + 1), (v >>> 8) & 0xFF);
+      this.dv.setUint8(this._addr(a + 2), (v >>> 16) & 0xFF); this.dv.setUint8(this._addr(a + 3), (v >>> 24) & 0xFF); }
 
     // Loader path: bypasses timing + protection (used to place the image / IVT),
     // exactly like an external programmer writing the part before power-on.
     poke8 (a, v) { this.dv.setUint8 (this._addr(a), v & 0xFF); }
-    poke32(a, v) { this.dv.setUint32(this._addr(a), v >>> 0, true); }
+    poke32(a, v) { v >>>= 0;
+      this.poke8(a, v & 0xFF); this.poke8(a + 1, (v >>> 8) & 0xFF);
+      this.poke8(a + 2, (v >>> 16) & 0xFF); this.poke8(a + 3, (v >>> 24) & 0xFF); }
     peek8 (a)    { return this.dv.getUint8(this._addr(a)); }
-    peek32(a)    { return this.dv.getUint32(this._addr(a), true) >>> 0; }
+    peek32(a)    { return (this.peek8(a) | (this.peek8(a + 1) << 8) |
+                           (this.peek8(a + 2) << 16) | (this.peek8(a + 3) << 24)) >>> 0; }
 
     // ---------- separate 16-bit I/O port space ----------
     mapPort(port, dev) { this.ports.set(port & 0xFFFF, dev); }
@@ -1851,34 +1932,36 @@ const HDD = (function () {
     or (a, b) { return this._std((a | b) >>> 0, false, false); },
     xor(a, b) { return this._std((a ^ b) >>> 0, false, false); },
     not(a)    { return { r: (~a) >>> 0 }; },            // NOT does not affect flags
-    shl(a, n) {
-      a >>>= 0; n &= 31; if (n === 0) return this._std(a, (this._lastCF|0), false, false);
+    // Count 0 leaves the operand and every flag alone, as on the real part.
+    // The caller passes the CPU's current CF because the ALU keeps no state.
+    shl(a, n, cf0) {
+      a >>>= 0; n &= 31; if (n === 0) return { r: a, cf: cf0 ? 1 : 0 };
       const cf = ((a >>> (32 - n)) & 1) === 1;
       const r = (a << n) >>> 0;
       const of = n === 1 ? (((r >>> 31) & 1) ^ (cf ? 1 : 0)) === 1 : false;
       return this._std(r, cf, of);
     },
-    shr(a, n) {
-      a >>>= 0; n &= 31; if (n === 0) return this._std(a, false, false);
+    shr(a, n, cf0) {
+      a >>>= 0; n &= 31; if (n === 0) return { r: a, cf: cf0 ? 1 : 0 };
       const cf = ((a >>> (n - 1)) & 1) === 1;
       const r = a >>> n;
       const of = n === 1 ? ((a >>> 31) & 1) === 1 : false;
       return this._std(r, cf, of);
     },
-    sar(a, n) {
-      a |= 0; n &= 31; if (n === 0) return this._std(a >>> 0, false, false);
+    sar(a, n, cf0) {
+      a |= 0; n &= 31; if (n === 0) return { r: a >>> 0, cf: cf0 ? 1 : 0 };
       const cf = ((a >>> (n - 1)) & 1) === 1;
       const r = (a >> n) >>> 0;                          // arithmetic (sign-propagating)
       return this._std(r, cf, false);
     },
-    rol(a, n) {
-      a >>>= 0; n &= 31; if (n === 0) return this._std(a, false, false);
+    rol(a, n, cf0) {
+      a >>>= 0; n &= 31; if (n === 0) return { r: a, cf: cf0 ? 1 : 0 };
       const r = ((a << n) | (a >>> (32 - n))) >>> 0;
       const cf = (r & 1) === 1;
       return this._std(r, cf, false);
     },
-    ror(a, n) {
-      a >>>= 0; n &= 31; if (n === 0) return this._std(a, false, false);
+    ror(a, n, cf0) {
+      a >>>= 0; n &= 31; if (n === 0) return { r: a, cf: cf0 ? 1 : 0 };
       const r = ((a >>> n) | (a << (32 - n))) >>> 0;
       const cf = ((r >>> 31) & 1) === 1;
       return this._std(r, cf, false);
@@ -1937,7 +2020,9 @@ const HDD = (function () {
       this.halted = false; this.faulted = false;
       this.totalCycles = 0; this.instrCount = 0;
       this.stage = 'idle'; this.lastMnemonic = '';
-      this.bus.cache.invalidate();
+      // A reset clears the performance counters too, not just the tags; the
+      // shell's hit-rate readout must not inherit the previous run's numbers.
+      this.bus.cache.reset();
       this._syncCR0();
     }
 
@@ -2144,11 +2229,11 @@ const HDD = (function () {
       two(0x26, 'OR',   1, (a, b)    => ALU.or(a, b));
       two(0x27, 'XOR',  1, (a, b)    => ALU.xor(a, b));
       two(0x28, 'TEST', 1, (a, b)    => ALU.and(a, b), { noWrite: true });
-      two(0x29, 'SHL',  1, (a, b)    => ALU.shl(a, b));
-      two(0x2A, 'SHR',  1, (a, b)    => ALU.shr(a, b));
-      two(0x2B, 'SAR',  1, (a, b)    => ALU.sar(a, b));
-      two(0x2C, 'ROL',  1, (a, b)    => ALU.rol(a, b));
-      two(0x2D, 'ROR',  1, (a, b)    => ALU.ror(a, b));
+      two(0x29, 'SHL',  1, (a, b, c) => ALU.shl(a, b, c.getFlag(FLAG.CF)));
+      two(0x2A, 'SHR',  1, (a, b, c) => ALU.shr(a, b, c.getFlag(FLAG.CF)));
+      two(0x2B, 'SAR',  1, (a, b, c) => ALU.sar(a, b, c.getFlag(FLAG.CF)));
+      two(0x2C, 'ROL',  1, (a, b, c) => ALU.rol(a, b, c.getFlag(FLAG.CF)));
+      two(0x2D, 'ROR',  1, (a, b, c) => ALU.ror(a, b, c.getFlag(FLAG.CF)));
 
       def(0x30, 'INC', 1, (c) => { const r = c.fetch8() & 7; const f = ALU.add(c.R[r], 1, 0); c.R[r] = f.r; c.setFlag(FLAG.ZF, f.zf); c.setFlag(FLAG.SF, f.sf); c.setFlag(FLAG.OF, f.of); c.setFlag(FLAG.PF, f.pf); }); // INC preserves CF
       def(0x31, 'DEC', 1, (c) => { const r = c.fetch8() & 7; const f = ALU.sub(c.R[r], 1, 0); c.R[r] = f.r; c.setFlag(FLAG.ZF, f.zf); c.setFlag(FLAG.SF, f.sf); c.setFlag(FLAG.OF, f.of); c.setFlag(FLAG.PF, f.pf); });
@@ -2306,7 +2391,11 @@ const HDD = (function () {
     fixup(label, pos, rel) { this.fixups.push({ label, pos, rel, from: rel ? pos + 4 : 0 }); }
 
     // Encode the "dest reg, src operand" family (ALU + MOV load form).
+    // The ISA has no store form for ALU operations: the destination is always
+    // the modrm.reg field. Reject anything else instead of emitting a modrm
+    // that silently writes R0.
     encodeRegSrc(op, dst, src) {
+      if (dst.kind !== 'reg') throw new Error('destination must be a general register');
       this.emit8(op);
       if (src.kind === 'reg')  { this.emitModRM(0, dst.n, src.n); return; }
       if (src.kind === 'imm')  { this.emitModRM(3, dst.n, 0); this._imm32(src); return; }
@@ -2393,7 +2482,7 @@ const HDD = (function () {
     _memSize(opStr) {
       // returns bytes for modrm memory operand disp: mode1 -> 1, mode2 -> 4
       const o = this.parseOperand(opStr, this.labels);
-      if (o.kind !== 'mem') return 0;
+      if (o.kind !== 'mem') throw new Error('LEA source must be [reg+disp]');
       const d32 = o.label || o.disp > 127 || o.disp < -128;
       return d32 ? 4 : 1;
     }
@@ -2408,6 +2497,8 @@ const HDD = (function () {
     _sizeMov(ops) {
       const dst = this.parseOperand(ops[0], this.labels);
       const src = this.parseOperand(ops[1], this.labels);
+      if (dst.kind === 'mem' && src.kind !== 'reg')
+        throw new Error('MOV memory destination requires a register source (e.g. "MOV [R1+8], R0")');
       if (dst.kind === 'reg' && src.kind === 'sreg') return 3;   // 0x16 op+r+s
       if (dst.kind === 'sreg' && src.kind === 'reg') return 3;   // 0x17
       if (dst.kind === 'reg' && src.kind === 'abs') return 6;    // 0x1A op+reg+imm32
@@ -2430,7 +2521,9 @@ const HDD = (function () {
       if (mnem in simple) { this.emit8(simple[mnem]); return; }
 
       const regOnly = { PUSH:0x14, POP:0x15, INC:0x30, DEC:0x31, NOT:0x32 };
-      if (mnem in regOnly) { this.emit8(regOnly[mnem]); this.emit8(P(0).n & 7); return; }
+      if (mnem in regOnly) { const o = P(0);
+        if (o.kind !== 'reg') throw new Error(mnem + ' requires a general register');
+        this.emit8(regOnly[mnem]); this.emit8(o.n & 7); return; }
 
       if (mnem === 'ENTER') { this.emit8(0x18); this._imm32(P(0)); return; }
       if (mnem === 'INT')   { this.emit8(0x60); this.emit8(P(0).val & 0xFF); return; }
@@ -2444,22 +2537,33 @@ const HDD = (function () {
         // deferring to a fixup (a raw label would otherwise look like an
         // absolute immediate). A numeric operand is treated as an absolute
         // target address for convenience.
-        this.emit8(branchOp[mnem]);
         const o = P(0);
+        if (o.kind !== 'imm') throw new Error('branch target must be an address or label');
+        if (o.label) throw new Error('undefined label: ' + o.label);
+        this.emit8(branchOp[mnem]);
         const nextIP = (this.loadAddr + this.bytes.length + 4) >>> 0;  // IP after disp32
         const target = o.val >>> 0;
         this.emit32((target - nextIP) >>> 0);
         return;
       }
 
-      if (mnem === 'IN')  { this.emit8(0x50); this.emit8(P(0).n & 7); const p = P(1); this.emit8(p.val & 0xFF); this.emit8((p.val >>> 8) & 0xFF); return; }
-      if (mnem === 'OUT') { this.emit8(0x51); const p = P(0); this.emit8(p.val & 0xFF); this.emit8((p.val >>> 8) & 0xFF); this.emit8(P(1).n & 7); return; }
+      if (mnem === 'IN')  { const r = P(0), p = P(1);
+        if (r.kind !== 'reg' || p.kind !== 'imm' || p.label) throw new Error('IN requires a general register and a constant port');
+        this.emit8(0x50); this.emit8(r.n & 7); this.emit8(p.val & 0xFF); this.emit8((p.val >>> 8) & 0xFF); return; }
+      if (mnem === 'OUT') { const p = P(0), r = P(1);
+        if (r.kind !== 'reg' || p.kind !== 'imm' || p.label) throw new Error('OUT requires a constant port and a general register');
+        this.emit8(0x51); this.emit8(p.val & 0xFF); this.emit8((p.val >>> 8) & 0xFF); this.emit8(r.n & 7); return; }
 
-      if (mnem === 'LEA') { this.emit8(0x12); const d = P(0), s = P(1);
+      if (mnem === 'LEA') { const d = P(0), s = P(1);
+        if (d.kind !== 'reg') throw new Error('LEA destination must be a general register');
+        if (s.kind !== 'mem') throw new Error('LEA source must be [reg+disp]');
+        this.emit8(0x12);
         const d32 = s.label || s.disp > 127 || s.disp < -128; this.emitModRM(d32 ? 2 : 1, d.n, s.base);
         if (d32) { const pos = this.bytes.length; if (s.label) this.fixup(s.label, pos, false); this.emit32(s.disp >>> 0); } else this.emit8(s.disp & 0xFF);
         return; }
-      if (mnem === 'XCHG') { this.emit8(0x13); const d = P(0), s = P(1); this.emitModRM(0, d.n, s.n); return; }
+      if (mnem === 'XCHG') { const d = P(0), s = P(1);
+        if (d.kind !== 'reg' || s.kind !== 'reg') throw new Error('XCHG requires two general registers');
+        this.emit8(0x13); this.emitModRM(0, d.n, s.n); return; }
 
       const alu = { ADD:0x20,ADC:0x21,SUB:0x22,SBB:0x23,CMP:0x24,AND:0x25,OR:0x26,XOR:0x27,
         TEST:0x28,SHL:0x29,SHR:0x2A,SAR:0x2B,ROL:0x2C,ROR:0x2D,MUL:0x33,IMUL:0x34,DIV:0x35,IDIV:0x36 };
@@ -2473,6 +2577,7 @@ const HDD = (function () {
         if (dst.kind === 'abs' && src.kind === 'reg')  { this.emit8(0x1B); this._imm32(dst); this.emit8(src.n & 7); return; }
         if (dst.kind === 'reg')                        { this.encodeRegSrc(0x10, dst, src); return; }
         if (dst.kind === 'mem') {                      // MOV [r+d], r  -> 0x11
+          if (src.kind !== 'reg') throw new Error('MOV memory destination requires a register source');
           this.emit8(0x11); const d32 = dst.label || dst.disp > 127 || dst.disp < -128;
           this.emitModRM(d32 ? 2 : 1, src.n, dst.base);
           if (d32) { const pos = this.bytes.length; if (dst.label) this.fixup(dst.label, pos, false); this.emit32(dst.disp >>> 0); } else this.emit8(dst.disp & 0xFF);
@@ -2840,7 +2945,7 @@ TIPS
  * TERMINAL.VMXE responds to \`help\` for a command list.
  * NETLINK.VMXE can fetch encyclopedia articles from the
    outer network via a filtered bridge.
- * CONFIG.VMXE lets you re-tune the phosphor and pixel size.
+ * CONFIG.VMXE lets you re-tune the phosphor and CRT effects.
  * Right-click in the EXPLORER for New/Delete/Rename.
  * Deleted files go to the RECYCLE BIN and can be restored.
  * Any "downloads" are captured into C:\\DOWNLOADS and never
@@ -2932,26 +3037,39 @@ const VFS = {
   },
 
   join(parts){ return parts.join('\\') },
-  parsePath(p){
+  // Resolve a typed path against `base` (the calling shell's cwd by default).
+  // `.` and `..` are folded here, so a relative path and a stacked `..` always
+  // land on the node the caller means - not on whatever VFS.cwd happens to be.
+  parsePath(p, base){
     if(!p) return null;
-    p = p.replace(/\//g,'\\');
+    p = String(p).replace(/\//g,'\\');
     let parts = p.split('\\').filter(Boolean);
-    if(!/^C:/i.test(parts[0])) parts = [...this.cwd, ...parts];
-    return parts;
+    if(!/^C:/i.test(parts[0]||'')) parts = [...(base || this.cwd), ...parts];
+    const out = [String(parts[0]||'C:').toUpperCase()==='C:' ? 'C:' : parts[0]];
+    for(const seg of parts.slice(1)){
+      if(seg==='.') continue;
+      if(seg==='..'){ if(out.length>1) out.pop(); continue; }
+      out.push(seg);
+    }
+    return out;
   },
+  // Walk a path from the root. `..` moves up one level (never above C:), and
+  // lookups stay case-insensitive, as they are on the FAT16 volume.
   resolve(parts){
-    if(!parts) return null;
-    let node = this.root;
-    if(parts[0].toUpperCase()!=='C:') return null;
+    if(!parts || !parts.length) return null;
+    if(String(parts[0]).toUpperCase()!=='C:') return null;
+    const stack=[this.root];
     for(let i=1;i<parts.length;i++){
       const seg = parts[i];
-      if(seg==='..') continue;
-      if(!node.children) return null;
-      const key = Object.keys(node.children).find(k=>k.toLowerCase()===seg.toLowerCase());
+      if(seg==='.'||seg==='') continue;
+      if(seg==='..'){ if(stack.length>1) stack.pop(); continue; }
+      const node = stack[stack.length-1];
+      if(!node || !node.children) return null;
+      const key = Object.keys(node.children).find(k=>k.toLowerCase()===String(seg).toLowerCase());
       if(!key) return null;
-      node = node.children[key];
+      stack.push(node.children[key]);
     }
-    return node;
+    return stack[stack.length-1];
   },
   ls(parts){
     const node = this.resolve(parts);
@@ -3097,16 +3215,28 @@ const VFS = {
     this.notify();
     return {ok:true, name};
   },
-  move(srcParts, dstDirParts){
+  // True when `node` is `root` or sits anywhere inside it. Used to stop a
+  // folder being moved into its own subtree, which would orphan its contents.
+  contains(root, node){
+    if(root===node) return true;
+    if(!root || root.type!=='dir') return false;
+    return Object.values(root.children||{}).some(c=>this.contains(c,node));
+  },
+  move(srcParts, dstDirParts, newName){
     const src = this.resolve(srcParts);
     if(!src) return {ok:false, reason:'source not found'};
     if(src.type==='sys') return {ok:false, reason:'protected system object'};
     const dstDir = this.resolve(dstDirParts);
     if(!dstDir || dstDir.type!=='dir') return {ok:false, reason:'destination not a directory'};
+    if(src.type==='dir' && this.contains(src, dstDir)) return {ok:false, reason:'cannot move a folder into itself'};
     const srcParent = this.resolve(srcParts.slice(0,-1));
-    const key = Object.keys(srcParent.children).find(k=>k.toLowerCase()===srcParts[srcParts.length-1].toLowerCase());
-    let name = key;
-    while(dstDir.children[name] && this.resolve([...dstDirParts,name])!==src) name = name.replace(/(\.[^.]+)?$/, '_MOVED$1');
+    if(!srcParent || srcParent.type!=='dir') return {ok:false, reason:'source parent not found'};
+    const key = Object.keys(srcParent.children).find(k=>k.toLowerCase()===String(srcParts[srcParts.length-1]).toLowerCase());
+    if(!key) return {ok:false, reason:'source not found'};
+    let name = newName || key;
+    const taken = (n)=>Object.keys(dstDir.children).some(k=>k.toLowerCase()===String(n).toLowerCase() && dstDir.children[k]!==src);
+    while(taken(name)) name = name.replace(/(\.[^.]+)?$/, '_MOVED$1');
+    if(dstDir===srcParent && name.toLowerCase()===key.toLowerCase()) return {ok:true, name:key};
     dstDir.children[name] = srcParent.children[key];
     delete srcParent.children[key];
     this.notify();
@@ -3149,9 +3279,15 @@ let BOOTED = false;
 
 async function bootSequence(soft){
   $('#desktop').classList.remove('on');
+  // Close every window through WM.close() so apps run their teardown (timers,
+  // audio voices, listeners) before the desktop is unlinked. Clearing the DOM
+  // directly left the media player's oscillator loop running after a reboot.
+  if(typeof WM!=='undefined'){
+    for(const id of [...WM.wins.keys()]){ try{ WM.close(id); }catch(e){} }
+    WM.wins.clear(); WM.active=null; WM.z=100;
+  }
   $('#windows').innerHTML='';
   $('#tasks').innerHTML='';
-  if(typeof WM!=='undefined'){ WM.wins.clear(); WM.active=null; WM.z=100; }
   if(typeof VMRES!=='undefined'){ VMRES.extraActive=0; VMRES.initMem(); }
   VFS.clearListeners();
 
@@ -3726,7 +3862,7 @@ const WM = {
     WM.wins.set(id,{id,el:w,opts,handle});
     // attach the resource footprint reserved by openApp()
     const _rec=WM.wins.get(id);
-    if(VMRES._pending){ _rec.proc=VMRES._pending; VMRES.register(id,_rec.proc.name,_rec.proc.mem,_rec.proc.cpuIdle); VMRES._pending=null; }
+    if(VMRES._pending){ const pr=VMRES._pending; VMRES._pending=null; if(VMRES.register(id,pr.name,pr.mem,pr.cpuIdle)) _rec.proc=pr; }
     WM.focus(id); WM.wireWindow(id); addTask(id,title,icon); beep(900,0.02);
     return handle;
   },
@@ -3922,7 +4058,10 @@ async function doShutdown(){
   const off=el('div'); off.id='poweroff';
   off.innerHTML=`<div class="po-inner"><div class="po-led"></div><div>VM POWERED OFF</div><div class="po-sub">sleeping, not gone \u00B7 we kept your seat</div><button id="poBtn">\u23FB POWER ON</button></div>`;
   $('#crt').appendChild(off);
-  $('#poBtn').addEventListener('click',()=>{ off.remove(); beep(880,0.05); bootSequence(true); });
+  // POWER ON resumes the parked session: the windows and their state were never
+  // torn down, so bring the same desktop back instead of re-running a boot that
+  // would close them. This is a sleep/wake, not a restart.
+  $('#poBtn').addEventListener('click',()=>{ off.remove(); beep(880,0.05); $('#desktop').classList.add('on'); startClock(); });
 }
 
 /* =========================================================
@@ -3934,8 +4073,6 @@ async function openApp(name,opts){
   if(!fn) return showSecurity('No handler for '+name);
   const mem=VMRES.footprint(name);
   if(!VMRES.canAlloc(mem)){ await showMemoryError(name,mem); return; }
-  // reserve the footprint; the window created inside fn() picks it up
-  VMRES._pending={name, mem, cpuIdle:VMRES.cpuIdleFor(name)};
   // Spin the program up ON THE REAL CPU. The Vulp-33 initializes the program's
   // RAM working set (sized to its footprint) as a genuine, cycle-accurate job
   // posted to the chip. The wall-clock cost is dictated by the 33 MHz core, so
@@ -3947,8 +4084,14 @@ async function openApp(name,opts){
     const initMs = Math.min(60, 12 + mem/64);
     await sleep(Math.min(2500, vmScale(initMs)));
   }
+  // Re-check after the (real-time) CPU spin-up: another app may have taken the
+  // RAM while this one was loading. Reserve only immediately before fn() runs,
+  // while its first window is still created synchronously, so a concurrent
+  // launch cannot steal this app's footprint.
+  if(!VMRES.canAlloc(mem)){ await showMemoryError(name,mem); return; }
+  VMRES._pending={name, mem, cpuIdle:VMRES.cpuIdleFor(name)};
   try{ return await withBusy(async()=>fn(opts)); }
-  finally{ VMRES._pending=null; }
+  finally{ if(VMRES._pending && VMRES._pending.name===name) VMRES._pending=null; }
 }
 /* =========================================================
    Real-web helpers  (unique URL per call -> a repeat/back
@@ -4025,6 +4168,9 @@ APPS.terminal=function(opts={}){
   const win=WM.open({title:'C:\\SYSTEM\\VMSH.VMXE',icon:'>_',width:660,height:410,status:'VMSH 9.7 ready'});
   const term=el('div','term'); win.body.appendChild(term);
   const state={cwd:[...VFS.cwd],history:[],hIdx:0};
+  // Every relative path in this shell resolves against THIS session's cwd, not
+  // the global VFS.cwd, so `cd C:\TEMP` then `cd SUB` really means C:\TEMP\SUB.
+  const abs=(p)=>VFS.parsePath(p, state.cwd);
   const print=(html,cls)=>{ const d=el('div','line'); if(cls) d.className+=' '+cls; d.innerHTML=html; term.appendChild(d); term.scrollTop=term.scrollHeight; };
   const prompt=()=>VFS.join(state.cwd)+'>';
   const banner=()=>{ print(`<span class="bright">VMOS 9.7 - Virtual Machine Shell (VMSH)</span>`); print(`<span class="dim">(c) 1998-2008 Kasai Kitsune Corp. Type 'help' for commands.</span>`); print(''); };
@@ -4080,14 +4226,14 @@ APPS.terminal=function(opts={}){
         { const kv=args.join(' '); const i=kv.indexOf('='); if(i<0){ const k=kv.trim(); const kk=Object.keys(VFS.env).find(x=>x.toLowerCase()===k.toLowerCase()); emit(kk?`${kk}=${VFS.env[kk]}`:`${k} not defined`); return; }
           const name=kv.slice(0,i).trim(), value=kv.slice(i+1); if(!value){ const kk=Object.keys(VFS.env).find(x=>x.toLowerCase()===name.toLowerCase()); if(kk) delete VFS.env[kk]; } else VFS.env[name]=value; return; }
       case 'dir': case 'ls': {
-        const p=args[0]?VFS.parsePath(args[0]):state.cwd; const list=VFS.ls(p);
+        const p=args[0]?abs(args[0]):state.cwd; const list=VFS.ls(p);
         if(!list){ emit('Path not found: '+(args[0]||'.')); return; }
         emit(' Directory of '+VFS.join(p)); emit('');
         for(const e of list){ const size=e.type==='dir'?'<DIR>      ':String(e.size||(e.content?.length||0)).padStart(9,' '); emit(` ${size}  ${e.name}`); }
         emit(`   ${list.length} item(s)`); return;
       }
       case 'tree': {
-        const p=args[0]?VFS.parsePath(args[0]):state.cwd; const root=VFS.resolve(p);
+        const p=args[0]?abs(args[0]):state.cwd; const root=VFS.resolve(p);
         if(!root||root.type!=='dir'){ emit('Path not found'); return; }
         emit(VFS.join(p));
         const walk=(node,pre)=>{ const ents=Object.entries(node.children||{}); ents.forEach(([n,c],i)=>{ const last=i===ents.length-1; emit(pre+(last?'\u2514\u2500 ':'\u251C\u2500 ')+n); if(c.type==='dir') walk(c,pre+(last?'   ':'\u2502  ')); }); };
@@ -4096,7 +4242,7 @@ APPS.terminal=function(opts={}){
       case 'cat': case 'type': {
         if(stdin && !args[0]){ emit(stdin); return; }
         if(!args[0]){ emit('Usage: cat <file>'); return; }
-        const parts=VFS.parsePath(args[0]); const node=VFS.resolve(parts);
+        const parts=abs(args[0]); const node=VFS.resolve(parts);
         if(!node||node.type==='dir'){ emit('File not found'); return; }
         const data=await withBusy(()=>VFS.readContent(parts));   // cold file pays a real platter read here
         if(node.type==='sys'){ emit('[SYSTEM FILE - HEADER ONLY]'); emit((data||'').split('\n').slice(0,5).join('\n')); return; }
@@ -4104,9 +4250,13 @@ APPS.terminal=function(opts={}){
       }
       case 'more': emit(stdin!=null?stdin:''); return;
       case 'find': {
-        const needle=(args.join(' ').replace(/^"|"$/g,''))||'';
+        // `dir | find "VMXE"` (stdin) and `find "VMXE" file.vmtxt` (file) both
+        // work. The old code swallowed the filename into the search string.
+        let needle=args[0]||'', fileArg=null;
+        if(/^".*"$/.test(needle)){ needle=needle.slice(1,-1); fileArg=args[1]||null; }
+        else if(args.length>1){ fileArg=args[args.length-1]; needle=args.slice(0,-1).join(' '); }
         let hay = stdin!=null ? stdin : '';
-        if(stdin==null && args.length>1){ const fp=VFS.parsePath(args[args.length-1]); const node=VFS.resolve(fp); hay=(node&&node.type!=='dir')?((await withBusy(()=>VFS.readContent(fp)))||''):''; }
+        if(stdin==null && fileArg){ const fp=abs(fileArg); const node=VFS.resolve(fp); hay=(node&&node.type!=='dir')?((await withBusy(()=>VFS.readContent(fp)))||''):''; }
         const lines=hay.split('\n').filter(l=>l.toLowerCase().includes(needle.toLowerCase()));
         emit(lines.join('\n')); return;
       }
@@ -4132,7 +4282,7 @@ APPS.terminal=function(opts={}){
       out=buf.join('\n'); pipeIn=out;
     }
     if(redir){
-      const p=/[\\\/]/.test(redir.file)?VFS.parsePath(redir.file):[...state.cwd,redir.file];
+      const p=abs(redir.file);
       const existing=VFS.resolve(p); let prev=''; if(redir.mode==='>>'&&existing&&existing.type!=='dir'){ const pc=await withBusy(()=>VFS.readContent(p)); if(pc) prev=pc+'\n'; }
       if(!/\.(vmtxt|vmmd|txt|md|vmbat)$/i.test(redir.file)){ await showSecurity('Redirection target must be a writable text file (.VMTXT/.VMMD/.VMBAT).'); return; }
       const r=VFS.write(p,prev+out,{type:'txt'}); if(!r.ok){ print(`<span class="err">${esc(r.reason)}</span>`); } else print(`<span class="dim">wrote ${out.split('\n').length} line(s) to ${esc(redir.file)}</span>`);
@@ -4146,42 +4296,53 @@ APPS.terminal=function(opts={}){
       case 'cd': {
         if(!args[0]){ print(esc(VFS.join(state.cwd))); return true; }
         if(args[0]==='..'){ if(state.cwd.length>1) state.cwd.pop(); return true; }
-        const p=VFS.parsePath(args[0]); const node=VFS.resolve(p);
+        const p=abs(args[0]); const node=VFS.resolve(p);
         if(!node||node.type!=='dir'){ print(`<span class="err">Directory not found: ${esc(args[0])}</span>`); return true; }
         state.cwd=p; return true;
       }
-      case 'edit': { if(!args[0]){ print(`<span class="err">Usage: edit <file></span>`); return true; } openApp('notepad',{path:VFS.parsePath(args[0])}); return true; }
+      case 'edit': { if(!args[0]){ print(`<span class="err">Usage: edit <file></span>`); return true; } openApp('notepad',{path:abs(args[0])}); return true; }
       case 'run': {
         if(!args[0]){ print(`<span class="err">Usage: run <name></span>`); return true; }
-        if(/\.vmbat$/i.test(args[0])){ await runBatch(VFS.parsePath(args[0])); return true; }
+        if(/\.vmbat$/i.test(args[0])){ await runBatch(abs(args[0])); return true; }
         const name=args[0].toUpperCase(); const list=VFS.ls(['C:','PROGRAMS'])||[]; const found=list.find(e=>e.name.toUpperCase()===name);
         if(!found||found.type!=='app'){ await showSecurity(`Executable not recognized: ${name}`); return true; }
         openApp(found.app); return true;
       }
-      case 'mkdir': { if(!args[0]){ print(`<span class="err">Usage: mkdir <name></span>`); return true; } const r=VFS.mkdir([...state.cwd,args[0]]); if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`); return true; }
-      case 'touch': { if(!args[0]){ print(`<span class="err">Usage: touch <name></span>`); return true; } const r=VFS.write([...state.cwd,args[0]],'',{type:'txt'}); if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`); return true; }
+      case 'mkdir': { if(!args[0]){ print(`<span class="err">Usage: mkdir <name></span>`); return true; } const r=VFS.mkdir(abs(args[0])); if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`); return true; }
+      case 'touch': { if(!args[0]){ print(`<span class="err">Usage: touch <name></span>`); return true; } const r=VFS.write(abs(args[0]),'',{type:'txt'}); if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`); return true; }
       case 'del': case 'rm': {
         if(!args[0]){ print(`<span class="err">Usage: del <file></span>`); return true; }
-        const p=/[\\\/]/.test(args[0])?VFS.parsePath(args[0]):[...state.cwd,args[0]]; const node=VFS.resolve(p);
+        const p=abs(args[0]); const node=VFS.resolve(p);
         if(!node){ print(`<span class="err">Not found.</span>`); return true; }
         if(node.type==='dir'&&Object.keys(node.children||{}).length){ print(`<span class="err">Directory not empty.</span>`); return true; }
         const r=VFS.remove(p); if(!r.ok) await showSecurity(r.reason); else print(`<span class="dim">deleted (to Recycle Bin): ${esc(args[0])}</span>`); return true;
       }
       case 'mv': {
         if(args.length<2){ print(`<span class="err">Usage: mv <src> <dst></span>`); return true; }
-        const srcP=/[\\\/]/.test(args[0])?VFS.parsePath(args[0]):[...state.cwd,args[0]];
-        const dstNode=VFS.resolve(/[\\\/]/.test(args[1])?VFS.parsePath(args[1]):[...state.cwd,args[1]]);
-        if(dstNode&&dstNode.type==='dir'){ const r=VFS.move(srcP,/[\\\/]/.test(args[1])?VFS.parsePath(args[1]):[...state.cwd,args[1]]); if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`); }
-        else { const r=VFS.rename(srcP,args[1]); if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`); }
+        const srcP=abs(args[0]); const dstP=abs(args[1]);
+        if(!VFS.resolve(srcP)){ print(`<span class="err">Source not found: ${esc(args[0])}</span>`); return true; }
+        const dstNode=VFS.resolve(dstP);
+        let r;
+        if(dstNode&&dstNode.type==='dir') r=VFS.move(srcP,dstP);
+        else {
+          const dstDir=dstP.slice(0,-1);
+          const sameDir=VFS.join(dstDir).toLowerCase()===VFS.join(srcP.slice(0,-1)).toLowerCase();
+          // rename in place, or move into the destination's parent under the new
+          // name - never leave a path-qualified name sitting in the source folder.
+          if(sameDir) r=VFS.rename(srcP,dstP[dstP.length-1]);
+          else r=VFS.move(srcP,dstDir,dstP[dstP.length-1]);
+        }
+        if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`);
         return true;
       }
       case 'cp': {
         if(args.length<2){ print(`<span class="err">Usage: cp <src> <dst></span>`); return true; }
-        const srcP=/[\\\/]/.test(args[0])?VFS.parsePath(args[0]):[...state.cwd,args[0]];
-        const dstArg=args[1]; const dstFull=/[\\\/]/.test(dstArg)?VFS.parsePath(dstArg):[...state.cwd,dstArg];
-        const dstNode=VFS.resolve(dstFull);
-        if(dstNode&&dstNode.type==='dir'){ const r=VFS.copy(srcP,dstFull); if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`); }
-        else { const r=VFS.copy(srcP,dstFull.slice(0,-1),dstFull[dstFull.length-1]); if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`); }
+        const srcP=abs(args[0]); const dstP=abs(args[1]);
+        const dstNode=VFS.resolve(dstP);
+        let r;
+        if(dstNode&&dstNode.type==='dir') r=VFS.copy(srcP,dstP);
+        else r=VFS.copy(srcP,dstP.slice(0,-1),dstP[dstP.length-1]);
+        if(!r.ok) print(`<span class="err">${esc(r.reason)}</span>`);
         return true;
       }
       case 'search': {
@@ -4210,7 +4371,7 @@ APPS.terminal=function(opts={}){
       case 'sudo': await showSecurity('This VM has no privilege ladder. Command refused.'); return true;
       case 'format': case 'rm-rf': await showSecurity('Destructive host command intercepted. Denied.'); return true;
     }
-    if(/\.vmbat$/i.test(cmd)){ const p=/[\\\/]/.test(cmd)?VFS.parsePath(cmd):[...state.cwd,cmd]; if(VFS.resolve(p)){ await runBatch(p); return true; } }
+    if(/\.vmbat$/i.test(cmd)){ const p=abs(cmd); if(VFS.resolve(p)){ await runBatch(p); return true; } }
     return false;
   }
 
@@ -4450,8 +4611,16 @@ Attribs  : ${node.type==='sys'?'R H S':'A'}</pre>`});
 }
 function openWith(parts){
   const opts=[['notepad','Notepad (text)'],['imgview','Image Viewer'],['player','Media Player'],['paint','Paint'],['basic','VMBASIC']];
-  const body=`Open <b>${esc(parts[parts.length-1])}</b> with:<br><br>`+opts.map(o=>`<label style="display:block;padding:2px 0;cursor:pointer"><input type="radio" name="ow" value="${o[0]}"> ${esc(o[1])}</label>`).join('');
-  showModal({title:'Open With',body,buttons:[{label:'Cancel',value:null},{label:'Open',value:'__ow__'}]}).then(v=>{ if(v!=='__ow__') return; const sel=document.querySelector('input[name="ow"]:checked'); if(!sel) return; openApp(sel.value,{path:parts}); });
+  const group='ow'+uid();
+  const body=`Open <b>${esc(parts[parts.length-1])}</b> with:<br><br>`+opts.map(o=>`<label style="display:block;padding:2px 0;cursor:pointer"><input type="radio" name="${group}" value="${o[0]}"> ${esc(o[1])}</label>`).join('');
+  let choice=null;
+  const p=showModal({title:'Open With',body,buttons:[{label:'Cancel',value:null},{label:'Open',value:'__ow__'}]});
+  // The modal (and its radios) is removed before the promise resolves, so
+  // remember the selection while the controls are still in the DOM.
+  document.querySelectorAll(`input[name="${group}"]`).forEach(inp=>{
+    inp.addEventListener('change',()=>{ if(inp.checked) choice=inp.value; });
+  });
+  p.then(v=>{ if(v!=='__ow__'||!choice) return; openApp(choice,{path:parts}); });
 }
 
 /* =========================================================
@@ -4486,7 +4655,7 @@ APPS.netlink=function(opts={}){
   async function showArticle(topic){
     view.innerHTML=`<div class="dim">FETCHING article: ${esc(topic)}\u2026</div>`;
     try{ const s=await wikiSummary(topic); if(!s){ view.innerHTML=`<div class="warn">No article.</div>`; return; }
-      view.innerHTML=`<h1>${esc(s.title)}</h1>${s.description?`<div class="dim">${esc(s.description)}</div>`:''}${s.thumbnail?`<img src="${esc(s.thumbnail.source)}" style="max-width:220px;border:2px solid var(--fg-dim);image-rendering:auto;margin:8px 0" data-savable="1">`:''}<p>${esc(s.extract||'').split('\n').map(esc).join('<br>')}</p><p class="dim">source: <a data-href="${esc(s.content_urls?.desktop?.page||'')}">${esc(s.content_urls?.desktop?.page||'')}</a></p><p><button data-savearticle="1" style="background:var(--panel);color:var(--fg-bright);border:none;box-shadow:inset -1px -1px 0 var(--bevel-lo),inset 1px 1px 0 var(--bevel-hi);padding:4px 10px;cursor:pointer;font-family:var(--font-ui);font-size:16px">SAVE ARTICLE TO C:\\DOWNLOADS</button></p>`;
+      view.innerHTML=`<h1>${esc(s.title)}</h1>${s.description?`<div class="dim">${esc(s.description)}</div>`:''}${s.thumbnail?`<img src="${esc(s.thumbnail.source)}" style="max-width:220px;border:2px solid var(--fg-dim);image-rendering:auto;margin:8px 0" data-savable="1">`:''}<p>${(s.extract||'').split('\n').map(esc).join('<br>')}</p><p class="dim">source: <a data-href="${esc(s.content_urls?.desktop?.page||'')}">${esc(s.content_urls?.desktop?.page||'')}</a></p><p><button data-savearticle="1" style="background:var(--panel);color:var(--fg-bright);border:none;box-shadow:inset -1px -1px 0 var(--bevel-lo),inset 1px 1px 0 var(--bevel-hi);padding:4px 10px;cursor:pointer;font-family:var(--font-ui);font-size:16px">SAVE ARTICLE TO C:\\DOWNLOADS</button></p>`;
       win.setTitle('NETLINK.VMXE - '+s.title);
       const btn=view.querySelector('[data-savearticle]');
       if(btn) btn.addEventListener('click',async()=>{ const filename=(s.title||'article').replace(/[^\w\-]+/g,'_')+'.VMTXT'; const content=`# ${s.title}\n\n${s.description||''}\n\n${s.extract||''}\n\nSource: ${s.content_urls?.desktop?.page||''}\n`; await interceptedDownload(filename,content,{type:'txt',size:content.length}); });
@@ -4968,8 +5137,16 @@ APPS.basic=function(){
     try{
       const expr=tok.replace(/[A-Za-z_][A-Za-z0-9_$]*/g,m=>{ const v=vars[m.toUpperCase()]; return v===undefined?'0':(typeof v==='string'?JSON.stringify(v):v); });
       return Function('"use strict";return ('+expr+')')();
-    }catch(e){ return vars[tok.toUpperCase()]!==undefined?vars[tok.toUpperCase()]:tok; }
+    }catch(e){ return vars[tok.toUpperCase()]!==undefined?vars[tok.toUpperCase()]:0; }
   }
+  // Split on `;` only outside string literals: PRINT "A;B" is one item.
+  function splitOutsideQuotes(s, sep){
+    const out=[]; let cur='', q=false;
+    for(let i=0;i<s.length;i++){ const ch=s[i]; if(ch==='"') q=!q; if(ch===sep && !q){ out.push(cur); cur=''; } else cur+=ch; }
+    out.push(cur); return out;
+  }
+  // BASIC spells equality `=`; JS needs `==`. Leave <=, >=, <>, < and > alone.
+  function basicExpr(s){ return s.replace(/==|<>|<=|>=|=|<|>/g, op => op==='='?'==':op==='<>'?'!=':op); }
   function runProgram(){
     const lines=[...program.keys()].sort((a,b)=>a-b);
     let i=0, guard=0;
@@ -4985,10 +5162,10 @@ APPS.basic=function(){
   function execStmt(src){
     const m=src.match(/^(\w+)\s*(.*)$/); if(!m) return;
     const kw=m[1].toUpperCase(), rest=m[2];
-    if(kw==='PRINT'){ const parts=rest.split(';').map(s=>s.trim()).filter(x=>x!==''); p(parts.map(getVal).join(' ')); return; }
+    if(kw==='PRINT'){ const parts=splitOutsideQuotes(rest,';').map(s=>s.trim()).filter(x=>x!==''); p(parts.map(getVal).join(' ')); return; }
     if(kw==='LET'||/^[A-Za-z_]\w*\s*=/.test(src)){ const s=kw==='LET'?rest:src; const eq=s.indexOf('='); const name=s.slice(0,eq).trim(); if(!setVar(name,getVal(s.slice(eq+1)))) p('?OUT OF MEMORY'); return; }
     if(kw==='GOTO'){ return {goto:parseInt(rest)}; }
-    if(kw==='IF'){ const mm=rest.match(/^(.*?)\s+THEN\s+(.*)$/i); if(mm){ const cond=getVal(mm[1].replace(/=/g,'==').replace(/<>/g,'!=')); if(cond) return execStmt(mm[2]); } return; }
+    if(kw==='IF'){ const mm=rest.match(/^(.*?)\s+THEN\s+(.*)$/i); if(mm){ const cond=getVal(basicExpr(mm[1])); if(cond) return execStmt(mm[2]); } return; }
     if(kw==='REM') return;
     if(kw==='END'||kw==='STOP') return {end:true};
     if(kw==='CLS'){ out.innerHTML=''; return; }

@@ -391,24 +391,36 @@
       this._spend(2);                   // T1 + T2 to external memory (miss/uncached/write)
     }
 
-    // ---------- memory reads (little-endian) ----------
+    // ---------- memory reads (little-endian, address lines wrap) ----------
+    // A 16/32-bit access can start near the top of RAM. Real address lines are
+    // masked, so the bytes wrap to 0 instead of running off the array. Each
+    // transaction still charges exactly one bus cycle, not one per byte.
     read8 (a) { a = this._addr(a); this._memCycle(a, false); return this.dv.getUint8(a); }
-    read16(a) { a = this._addr(a); this._memCycle(a, false); return this.dv.getUint16(a, true); }
-    read32(a) { a = this._addr(a); this._memCycle(a, false); return this.dv.getUint32(a, true) >>> 0; }
+    read16(a) { a = this._addr(a); this._memCycle(a, false);
+      return (this.dv.getUint8(a) | (this.dv.getUint8(this._addr(a + 1)) << 8)) >>> 0; }
+    read32(a) { a = this._addr(a); this._memCycle(a, false);
+      return (this.dv.getUint8(a) | (this.dv.getUint8(this._addr(a + 1)) << 8) |
+              (this.dv.getUint8(this._addr(a + 2)) << 16) | (this.dv.getUint8(this._addr(a + 3)) << 24)) >>> 0; }
 
-    // ---------- memory writes (write-through) ----------
+    // ---------- memory writes (write-through, address lines wrap) ----------
     // NOTE: writes are unchecked here; access-rule enforcement (kernel floor ->
     // #GP) lives in the CPU, which owns the protection policy (spec §7).
     write8 (a, v) { a = this._addr(a); this._memCycle(a, true); this.dv.setUint8 (a, v & 0xFF); }
-    write16(a, v) { a = this._addr(a); this._memCycle(a, true); this.dv.setUint16(a, v & 0xFFFF, true); }
-    write32(a, v) { a = this._addr(a); this._memCycle(a, true); this.dv.setUint32(a, v >>> 0, true); }
+    write16(a, v) { a = this._addr(a); this._memCycle(a, true);
+      this.dv.setUint8(a, v & 0xFF); this.dv.setUint8(this._addr(a + 1), (v >>> 8) & 0xFF); }
+    write32(a, v) { a = this._addr(a); this._memCycle(a, true); v >>>= 0;
+      this.dv.setUint8(a, v & 0xFF); this.dv.setUint8(this._addr(a + 1), (v >>> 8) & 0xFF);
+      this.dv.setUint8(this._addr(a + 2), (v >>> 16) & 0xFF); this.dv.setUint8(this._addr(a + 3), (v >>> 24) & 0xFF); }
 
     // Loader path: bypasses timing + protection (used to place the image / IVT),
     // exactly like an external programmer writing the part before power-on.
     poke8 (a, v) { this.dv.setUint8 (this._addr(a), v & 0xFF); }
-    poke32(a, v) { this.dv.setUint32(this._addr(a), v >>> 0, true); }
+    poke32(a, v) { v >>>= 0;
+      this.poke8(a, v & 0xFF); this.poke8(a + 1, (v >>> 8) & 0xFF);
+      this.poke8(a + 2, (v >>> 16) & 0xFF); this.poke8(a + 3, (v >>> 24) & 0xFF); }
     peek8 (a)    { return this.dv.getUint8(this._addr(a)); }
-    peek32(a)    { return this.dv.getUint32(this._addr(a), true) >>> 0; }
+    peek32(a)    { return (this.peek8(a) | (this.peek8(a + 1) << 8) |
+                           (this.peek8(a + 2) << 16) | (this.peek8(a + 3) << 24)) >>> 0; }
 
     // ---------- separate 16-bit I/O port space ----------
     mapPort(port, dev) { this.ports.set(port & 0xFFFF, dev); }
@@ -462,34 +474,36 @@
     or (a, b) { return this._std((a | b) >>> 0, false, false); },
     xor(a, b) { return this._std((a ^ b) >>> 0, false, false); },
     not(a)    { return { r: (~a) >>> 0 }; },            // NOT does not affect flags
-    shl(a, n) {
-      a >>>= 0; n &= 31; if (n === 0) return this._std(a, (this._lastCF|0), false, false);
+    // Count 0 leaves the operand and the carry flag alone, as on the real part.
+    // The caller passes the CPU's current CF because the ALU keeps no state.
+    shl(a, n, cf0) {
+      a >>>= 0; n &= 31; if (n === 0) return { r: a, cf: cf0 ? 1 : 0 };
       const cf = ((a >>> (32 - n)) & 1) === 1;
       const r = (a << n) >>> 0;
       const of = n === 1 ? (((r >>> 31) & 1) ^ (cf ? 1 : 0)) === 1 : false;
       return this._std(r, cf, of);
     },
-    shr(a, n) {
-      a >>>= 0; n &= 31; if (n === 0) return this._std(a, false, false);
+    shr(a, n, cf0) {
+      a >>>= 0; n &= 31; if (n === 0) return { r: a, cf: cf0 ? 1 : 0 };
       const cf = ((a >>> (n - 1)) & 1) === 1;
       const r = a >>> n;
       const of = n === 1 ? ((a >>> 31) & 1) === 1 : false;
       return this._std(r, cf, of);
     },
-    sar(a, n) {
-      a |= 0; n &= 31; if (n === 0) return this._std(a >>> 0, false, false);
+    sar(a, n, cf0) {
+      a |= 0; n &= 31; if (n === 0) return { r: a >>> 0, cf: cf0 ? 1 : 0 };
       const cf = ((a >>> (n - 1)) & 1) === 1;
       const r = (a >> n) >>> 0;                          // arithmetic (sign-propagating)
       return this._std(r, cf, false);
     },
-    rol(a, n) {
-      a >>>= 0; n &= 31; if (n === 0) return this._std(a, false, false);
+    rol(a, n, cf0) {
+      a >>>= 0; n &= 31; if (n === 0) return { r: a, cf: cf0 ? 1 : 0 };
       const r = ((a << n) | (a >>> (32 - n))) >>> 0;
       const cf = (r & 1) === 1;
       return this._std(r, cf, false);
     },
-    ror(a, n) {
-      a >>>= 0; n &= 31; if (n === 0) return this._std(a, false, false);
+    ror(a, n, cf0) {
+      a >>>= 0; n &= 31; if (n === 0) return { r: a, cf: cf0 ? 1 : 0 };
       const r = ((a >>> n) | (a << (32 - n))) >>> 0;
       const cf = ((r >>> 31) & 1) === 1;
       return this._std(r, cf, false);
@@ -548,7 +562,9 @@
       this.halted = false; this.faulted = false;
       this.totalCycles = 0; this.instrCount = 0;
       this.stage = 'idle'; this.lastMnemonic = '';
-      this.bus.cache.invalidate();
+      // A reset clears the performance counters too, not just the tags; the
+      // bench's hit-rate readout must not inherit the previous run's numbers.
+      this.bus.cache.reset();
       this._syncCR0();
     }
 
@@ -755,11 +771,11 @@
       two(0x26, 'OR',   1, (a, b)    => ALU.or(a, b));
       two(0x27, 'XOR',  1, (a, b)    => ALU.xor(a, b));
       two(0x28, 'TEST', 1, (a, b)    => ALU.and(a, b), { noWrite: true });
-      two(0x29, 'SHL',  1, (a, b)    => ALU.shl(a, b));
-      two(0x2A, 'SHR',  1, (a, b)    => ALU.shr(a, b));
-      two(0x2B, 'SAR',  1, (a, b)    => ALU.sar(a, b));
-      two(0x2C, 'ROL',  1, (a, b)    => ALU.rol(a, b));
-      two(0x2D, 'ROR',  1, (a, b)    => ALU.ror(a, b));
+      two(0x29, 'SHL',  1, (a, b, c) => ALU.shl(a, b, c.getFlag(FLAG.CF)));
+      two(0x2A, 'SHR',  1, (a, b, c) => ALU.shr(a, b, c.getFlag(FLAG.CF)));
+      two(0x2B, 'SAR',  1, (a, b, c) => ALU.sar(a, b, c.getFlag(FLAG.CF)));
+      two(0x2C, 'ROL',  1, (a, b, c) => ALU.rol(a, b, c.getFlag(FLAG.CF)));
+      two(0x2D, 'ROR',  1, (a, b, c) => ALU.ror(a, b, c.getFlag(FLAG.CF)));
 
       def(0x30, 'INC', 1, (c) => { const r = c.fetch8() & 7; const f = ALU.add(c.R[r], 1, 0); c.R[r] = f.r; c.setFlag(FLAG.ZF, f.zf); c.setFlag(FLAG.SF, f.sf); c.setFlag(FLAG.OF, f.of); c.setFlag(FLAG.PF, f.pf); }); // INC preserves CF
       def(0x31, 'DEC', 1, (c) => { const r = c.fetch8() & 7; const f = ALU.sub(c.R[r], 1, 0); c.R[r] = f.r; c.setFlag(FLAG.ZF, f.zf); c.setFlag(FLAG.SF, f.sf); c.setFlag(FLAG.OF, f.of); c.setFlag(FLAG.PF, f.pf); });
@@ -917,7 +933,11 @@
     fixup(label, pos, rel) { this.fixups.push({ label, pos, rel, from: rel ? pos + 4 : 0 }); }
 
     // Encode the "dest reg, src operand" family (ALU + MOV load form).
+    // The ISA has no store form for ALU operations: the destination is always
+    // the modrm.reg field. Reject anything else instead of emitting a modrm
+    // that silently writes R0.
     encodeRegSrc(op, dst, src) {
+      if (dst.kind !== 'reg') throw new Error('destination must be a general register');
       this.emit8(op);
       if (src.kind === 'reg')  { this.emitModRM(0, dst.n, src.n); return; }
       if (src.kind === 'imm')  { this.emitModRM(3, dst.n, 0); this._imm32(src); return; }
@@ -1004,7 +1024,7 @@
     _memSize(opStr) {
       // returns bytes for modrm memory operand disp: mode1 -> 1, mode2 -> 4
       const o = this.parseOperand(opStr, this.labels);
-      if (o.kind !== 'mem') return 0;
+      if (o.kind !== 'mem') throw new Error('LEA source must be [reg+disp]');
       const d32 = o.label || o.disp > 127 || o.disp < -128;
       return d32 ? 4 : 1;
     }
@@ -1019,6 +1039,8 @@
     _sizeMov(ops) {
       const dst = this.parseOperand(ops[0], this.labels);
       const src = this.parseOperand(ops[1], this.labels);
+      if (dst.kind === 'mem' && src.kind !== 'reg')
+        throw new Error('MOV memory destination requires a register source (e.g. "MOV [R1+8], R0")');
       if (dst.kind === 'reg' && src.kind === 'sreg') return 3;   // 0x16 op+r+s
       if (dst.kind === 'sreg' && src.kind === 'reg') return 3;   // 0x17
       if (dst.kind === 'reg' && src.kind === 'abs') return 6;    // 0x1A op+reg+imm32
@@ -1041,7 +1063,9 @@
       if (mnem in simple) { this.emit8(simple[mnem]); return; }
 
       const regOnly = { PUSH:0x14, POP:0x15, INC:0x30, DEC:0x31, NOT:0x32 };
-      if (mnem in regOnly) { this.emit8(regOnly[mnem]); this.emit8(P(0).n & 7); return; }
+      if (mnem in regOnly) { const o = P(0);
+        if (o.kind !== 'reg') throw new Error(mnem + ' requires a general register');
+        this.emit8(regOnly[mnem]); this.emit8(o.n & 7); return; }
 
       if (mnem === 'ENTER') { this.emit8(0x18); this._imm32(P(0)); return; }
       if (mnem === 'INT')   { this.emit8(0x60); this.emit8(P(0).val & 0xFF); return; }
@@ -1055,22 +1079,33 @@
         // deferring to a fixup (a raw label would otherwise look like an
         // absolute immediate). A numeric operand is treated as an absolute
         // target address for convenience.
-        this.emit8(branchOp[mnem]);
         const o = P(0);
+        if (o.kind !== 'imm') throw new Error('branch target must be an address or label');
+        if (o.label) throw new Error('undefined label: ' + o.label);
+        this.emit8(branchOp[mnem]);
         const nextIP = (this.loadAddr + this.bytes.length + 4) >>> 0;  // IP after disp32
         const target = o.val >>> 0;
         this.emit32((target - nextIP) >>> 0);
         return;
       }
 
-      if (mnem === 'IN')  { this.emit8(0x50); this.emit8(P(0).n & 7); const p = P(1); this.emit8(p.val & 0xFF); this.emit8((p.val >>> 8) & 0xFF); return; }
-      if (mnem === 'OUT') { this.emit8(0x51); const p = P(0); this.emit8(p.val & 0xFF); this.emit8((p.val >>> 8) & 0xFF); this.emit8(P(1).n & 7); return; }
+      if (mnem === 'IN')  { const r = P(0), p = P(1);
+        if (r.kind !== 'reg' || p.kind !== 'imm' || p.label) throw new Error('IN requires a general register and a constant port');
+        this.emit8(0x50); this.emit8(r.n & 7); this.emit8(p.val & 0xFF); this.emit8((p.val >>> 8) & 0xFF); return; }
+      if (mnem === 'OUT') { const p = P(0), r = P(1);
+        if (r.kind !== 'reg' || p.kind !== 'imm' || p.label) throw new Error('OUT requires a constant port and a general register');
+        this.emit8(0x51); this.emit8(p.val & 0xFF); this.emit8((p.val >>> 8) & 0xFF); this.emit8(r.n & 7); return; }
 
-      if (mnem === 'LEA') { this.emit8(0x12); const d = P(0), s = P(1);
+      if (mnem === 'LEA') { const d = P(0), s = P(1);
+        if (d.kind !== 'reg') throw new Error('LEA destination must be a general register');
+        if (s.kind !== 'mem') throw new Error('LEA source must be [reg+disp]');
+        this.emit8(0x12);
         const d32 = s.label || s.disp > 127 || s.disp < -128; this.emitModRM(d32 ? 2 : 1, d.n, s.base);
         if (d32) { const pos = this.bytes.length; if (s.label) this.fixup(s.label, pos, false); this.emit32(s.disp >>> 0); } else this.emit8(s.disp & 0xFF);
         return; }
-      if (mnem === 'XCHG') { this.emit8(0x13); const d = P(0), s = P(1); this.emitModRM(0, d.n, s.n); return; }
+      if (mnem === 'XCHG') { const d = P(0), s = P(1);
+        if (d.kind !== 'reg' || s.kind !== 'reg') throw new Error('XCHG requires two general registers');
+        this.emit8(0x13); this.emitModRM(0, d.n, s.n); return; }
 
       const alu = { ADD:0x20,ADC:0x21,SUB:0x22,SBB:0x23,CMP:0x24,AND:0x25,OR:0x26,XOR:0x27,
         TEST:0x28,SHL:0x29,SHR:0x2A,SAR:0x2B,ROL:0x2C,ROR:0x2D,MUL:0x33,IMUL:0x34,DIV:0x35,IDIV:0x36 };
@@ -1084,6 +1119,7 @@
         if (dst.kind === 'abs' && src.kind === 'reg')  { this.emit8(0x1B); this._imm32(dst); this.emit8(src.n & 7); return; }
         if (dst.kind === 'reg')                        { this.encodeRegSrc(0x10, dst, src); return; }
         if (dst.kind === 'mem') {                      // MOV [r+d], r  -> 0x11
+          if (src.kind !== 'reg') throw new Error('MOV memory destination requires a register source');
           this.emit8(0x11); const d32 = dst.label || dst.disp > 127 || dst.disp < -128;
           this.emitModRM(d32 ? 2 : 1, src.n, dst.base);
           if (d32) { const pos = this.bytes.length; if (dst.label) this.fixup(dst.label, pos, false); this.emit32(dst.disp >>> 0); } else this.emit8(dst.disp & 0xFF);

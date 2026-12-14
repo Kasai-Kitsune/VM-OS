@@ -40,7 +40,7 @@ That said, a few things in here are real:
 * **CALC.VMXE / CLOCK.VMXE / CHARMAP.VMXE:** calculator, clock, and character map utilities
 * **FIND.VMXE:** find files by name across the simulated filesystem; content search demand-reads each candidate off the disk, like a real grep -r
 * **DEFRAG.VMXE:** disk optimizer that visibly reworks the page allocator's fragmentation
-* **CONFIG.VMXE:** theme, phosphor, and pixel-size tuning, plus reboot/saver shortcuts
+* **CONFIG.VMXE:** theme, phosphor, and CRT-effect tuning, plus reboot/saver shortcuts
 * **SYSINFO / HELP.VMXE:** About panel and an in-universe help browser (topics include Memory & CPU, Terminal, Solitaire, About)
 * **NETLINK.VMXE:** the one app that leaves the sandbox — live Wikipedia summary lookups and DuckDuckGo instant answers, rendered in retro-browser chrome, exempt from the CPU budget since the "lifting" happens on the far side of the bridge
 * **Idle screensaver:** Matrix-style glyph rain after 3 minutes of inactivity, itself a real CPU load that throttles with the rest of the system

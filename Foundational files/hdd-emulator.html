@@ -195,11 +195,12 @@
   const THERM = {
     ambientC: 24,
     idleFloorC: 34,          // spinning-but-idle steady state
-    heatPerSeekDeg: 0.010,   // per cylinder crossed
+    heatPerSeekDeg: 0.0012,  // per cylinder crossed (full stroke ~1.2C)
     heatPerSectorDeg: 0.0009,
     spinHeatPerMs: 0.00035,  // spindle friction while spinning
     coolPerMs: 0.00060,      // Newtonian cooling coefficient toward ambient
     recalDeltaC: 3.0,        // trigger thermal recal per this much drift
+    recalCooldownMs: 4000,   // never chain recals; let the coil cool first
     recalMinMs: 90,
     recalMaxMs: 380,
     seekDriftPerDeg: 0.0022  // seek time scales with (temp - idleFloor)
@@ -212,6 +213,7 @@
     cmdOverheadCycles: 2400, // decode + setup per command
     eccCyclesPerSector: 900
   };
+  const BUF_SECTORS = Math.floor(CTRL.bufferBytes / 512); // 32 KB read-ahead buffer
 
   // ATA status bits
   const ST = { BSY:0x80, DRDY:0x40, DWF:0x20, DSC:0x10, DRQ:0x08, CORR:0x04, IDX:0x02, ERR:0x01 };
@@ -292,6 +294,7 @@
       // thermal
       this.tempC = THERM.ambientC;
       this._tempAtLastRecal = THERM.ambientC;
+      this._lastRecalAt = -Infinity;
       this.recalCount = 0;
 
       // wear / defects
@@ -367,9 +370,11 @@
     // advance simulated time by dt ms (host-clock path also uses this)
     advance(dt) {
       if (dt <= 0) return;
-      // integrate in bounded steps so thermal/wear stay stable at any dt
+      // 1 ms steps: fine enough that rotational latency and the PIO handshake
+      // are not quantised into full 8 ms ticks (which made a track read ~8x
+      // slow). The thermal integrator is stable at this step.
       let remain = dt;
-      const STEP = 8;
+      const STEP = 1;
       while (remain > 0) {
         const s = Math.min(STEP, remain);
         this.clock += s;
@@ -441,8 +446,11 @@
       this.tempC += (floor - this.tempC) * (1 - Math.exp(-THERM.coolPerMs * dt));
       if (this.spinning) this.headHoursMs += dt;
 
-      // thermal recalibration trigger
+      // thermal recalibration trigger. A cooldown is essential: a recal is a
+      // full-stroke seek out and back, and without the pause its own coil heat
+      // re-arms the 3 C trigger immediately, so the drive never leaves BSY.
       if (this.atSpeed && !this.op &&
+          this.clock - this._lastRecalAt >= THERM.recalCooldownMs &&
           Math.abs(this.tempC - this._tempAtLastRecal) >= THERM.recalDeltaC) {
         this._triggerThermalRecal();
       }
@@ -450,6 +458,7 @@
     _triggerThermalRecal() {
       const dur = THERM.recalMinMs + this.jitterRng() * (THERM.recalMaxMs - THERM.recalMinMs);
       this._tempAtLastRecal = this.tempC;
+      this._lastRecalAt = this.clock;
       this.recalCount++; this.stats.recals++; this.stats.thermalPauseMs += dur;
       // model as a blocking op that also re-references heads (seek 0 and back)
       this.op = { kind:'thermal-recal', phase:'busy', endsAt:this.clock + dur, restoreCyl:this.cylinder };
@@ -573,6 +582,7 @@
           const withRetry = (cmd === CMD.READ || cmd === CMD.WRITE || cmd === CMD.VERIFY);
           this.op = { kind:isWrite?'write':(isVerify?'verify':'read'),
                       lba, count, index:0, withRetry, phase:'seek',
+                      buf:[], mediaNext:lba, rotateUntil:0,
                       startCHS:{startCyl,startHead,startSec} };
           const { cyl } = this.lbaToCHS(lba);
           this._beginSeek(this._cylNow(), cyl);
@@ -637,6 +647,7 @@
       }
 
       // read / write / verify pipeline
+      if (op.kind === 'read') { this._serviceRead(op); return; }
       if (op.phase === 'seek') {
         if (!this._seek) {
           if (!this.atSpeed) return; // must be at speed to read media
@@ -648,13 +659,7 @@
       if (op.phase === 'rotate') {
         if (this.clock >= op.rotateUntil) {
           const lba = op.lba + op.index;
-          if (op.kind === 'read') {
-            const sec = this._mediaRead(lba, op.withRetry);
-            if (sec.error) { this._fail(sec.error, op.index); return; }
-            this._beginTransfer(sec.data, 'read', 512);
-            this.reg.status = (this.reg.status & ~ST.BSY) | ST.DRDY | ST.DRQ;
-            this.irq = true; op.phase = 'xfer';
-          } else if (op.kind === 'write') {
+          if (op.kind === 'write') {
             this._beginTransfer(new Uint8Array(512), 'write', 512);
             this.reg.status = (this.reg.status & ~ST.BSY) | ST.DRQ;
             op.phase = 'xfer';
@@ -669,6 +674,35 @@
         return;
       }
       // 'xfer' phase waits for host to drain/fill the data register
+    }
+
+    // READ look-ahead. The platter does not stop while the host drains a sector;
+    // the controller keeps pulling passing sectors into its 32 KB buffer. A
+    // sequential 17-sector track read therefore takes about one revolution, not
+    // one host frame (or one 8 ms step) per sector.
+    _serviceRead(op) {
+      const end = op.lba + op.count;
+      if (op.phase === 'seek') {
+        if (this._seek) return;
+        if (!this.atSpeed) return;      // must be at speed to read media
+        op.phase = 'rotate';
+        op.rotateUntil = this.clock + this._rotLatencyTo(op.mediaNext);
+      }
+      let guard = 0;
+      while (op.buf.length < BUF_SECTORS && op.mediaNext < end &&
+             this.clock >= op.rotateUntil && guard++ < BUF_SECTORS) {
+        const sec = this._mediaRead(op.mediaNext, op.withRetry);
+        if (sec.error) { op.buf.length = 0; this.xfer = null; this._fail(sec.error, op.mediaNext - op.lba); return; }
+        op.buf.push(sec.data);
+        op.mediaNext++;
+        op.rotateUntil = (op.mediaNext < end) ? this.clock + this._rotLatencyTo(op.mediaNext) : 0;
+        if (!this.xfer) break;          // hand the first sector to the host now
+      }
+      if (!this.xfer && op.buf.length) {
+        this._beginTransfer(op.buf[0], 'read', 512);
+        this.reg.status = (this.reg.status & ~ST.BSY) | ST.DRDY | ST.DRQ;
+        this.irq = true; op.phase = 'xfer';
+      }
     }
 
     _rotLatencyTo(lba) {
@@ -691,6 +725,21 @@
       this.reg.status &= ~ST.DRQ;
       if (op.kind === 'identify') { this.op = null; this.reg.status |= ST.DRDY; this.xfer = null; return; }
       this.stats.bytesRead += 512; this.readTotal++;
+      if (op.kind === 'read') {
+        op.buf.shift(); op.index++;
+        if (op.index >= op.count) { this.xfer = null; this._complete(ST.DSC); return; }
+        if (op.buf.length) {          // next sector is already in the buffer
+          this._beginTransfer(op.buf[0], 'read', 512);
+          this.reg.status = (this.reg.status & ~ST.BSY) | ST.DRDY | ST.DRQ;
+          op.phase = 'xfer';
+          return;
+        }
+        this.xfer = null;             // the drained sector is gone; wait for media
+        this.reg.status = (this.reg.status & ~ST.DRQ) | ST.BSY;
+        op.phase = 'rotate';
+        op.rotateUntil = this.clock + this._rotLatencyTo(op.mediaNext);
+        return;
+      }
       this._afterSector();
     }
     _sectorFilled() { // finished receiving a write sector from host
@@ -804,12 +853,18 @@
     _pollUntil(pred, timeoutMs = 60000) {
       return new Promise((resolve, reject) => {
         const startClk = this.clock;
+        // Bounded batch, then yield. The old host-clock path called check()
+        // recursively once per simulated ms, which overflows the stack on a
+        // long spin-up or seek. This stays iterative.
         const check = () => {
-          this._service();
-          if (pred()) return resolve();
-          if (this.clock - startClk > timeoutMs) return reject(new Error('ATA timeout'));
-          if (this.selfClock) setTimeout(check, 1);
-          else { this.advance(1); check(); }
+          for (let i = 0; i < 64; i++) {
+            this._service();
+            if (pred()) return resolve();
+            if (this.clock - startClk > timeoutMs) return reject(new Error('ATA timeout'));
+            if (this.selfClock) break;      // the real-time loop advances the clock
+            this.advance(1);
+          }
+          setTimeout(check, this.selfClock ? 1 : 0);
         };
         check();
       });
@@ -1046,34 +1101,48 @@
         : new Uint8Array((typeof bytes === 'number') ? bytes : 0);
       if (typeof bytes === 'number') for (let i = 0; i < data.length; i++) data[i] = (i * 31 + 7) & 0xff;
 
+      // Read the directory BEFORE spending clusters: a duplicate name or a full
+      // root must fail cleanly, without leaking a chain or adding a second entry.
+      const nm = str8_3(name);
+      const root = await this._readRoot();
+      let slot = -1;
+      for (let o = 0; o < root.length; o += 32) {
+        if (root[o] === 0x00) { if (slot < 0) slot = o; break; }
+        if (root[o] === 0xE5) { if (slot < 0) slot = o; continue; }
+        if (root[o + 11] & 0x08) continue;              // volume label / LFN
+        if (this._name(root, o, true) === nm) throw new Error('file already exists: ' + name);
+      }
+      if (slot < 0) throw new Error('root directory full');
+
       const spc = this.bpb.spc, cbytes = spc * SEC;
       const nClusters = Math.max(1, Math.ceil(data.length / cbytes));
-      // allocate via first-fit, chaining as we go (fragments across holes)
       const chain = [];
-      let search = 2;
-      for (let i = 0; i < nClusters; i++) {
-        const c = this._firstFree(search);
-        if (c < 0) throw new Error('disk full');
-        chain.push(c);
-        await this._setFat(c, 0xFFFF); // claim (EOC for now)
-        search = c + 1;
-      }
-      for (let i = 0; i < chain.length - 1; i++) await this._setFat(chain[i], chain[i + 1]);
-      await this._setFat(chain[chain.length - 1], 0xFFFF);
+      try {
+        // allocate via first-fit, chaining as we go (fragments across holes)
+        let search = 2;
+        for (let i = 0; i < nClusters; i++) {
+          const c = this._firstFree(search);
+          if (c < 0) throw new Error('disk full');
+          chain.push(c);
+          await this._setFat(c, 0xFFFF); // claim (EOC for now)
+          search = c + 1;
+        }
+        for (let i = 0; i < chain.length - 1; i++) await this._setFat(chain[i], chain[i + 1]);
+        await this._setFat(chain[chain.length - 1], 0xFFFF);
 
-      // write the data clusters (through the bus => real seeks between fragments)
-      for (let i = 0; i < chain.length; i++) {
-        const buf = new Uint8Array(cbytes);
-        buf.set(data.subarray(i * cbytes, Math.min((i + 1) * cbytes, data.length)));
-        await this._wr(this._clusterLBA(chain[i]), buf, spc);
+        // write the data clusters (through the bus => real seeks between fragments)
+        for (let i = 0; i < chain.length; i++) {
+          const buf = new Uint8Array(cbytes);
+          buf.set(data.subarray(i * cbytes, Math.min((i + 1) * cbytes, data.length)));
+          await this._wr(this._clusterLBA(chain[i]), buf, spc);
+        }
+      } catch (e) {
+        // never leave claimed-but-unused clusters behind
+        for (const c of chain) { try { await this._setFat(c, 0x0000); } catch (_) {} }
+        throw e;
       }
 
       // add directory entry (first free slot)
-      const root = await this._readRoot();
-      let slot = -1;
-      for (let o = 0; o < root.length; o += 32) { if (root[o] === 0x00 || root[o] === 0xE5) { slot = o; break; } }
-      if (slot < 0) throw new Error('root directory full');
-      const nm = str8_3(name);
       this._ascii(root, slot, nm);
       root[slot + 11] = 0x20; // archive
       this._u16(root, slot + 26, chain[0]);
